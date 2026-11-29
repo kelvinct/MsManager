@@ -3,6 +3,7 @@ package com.example.manager.utils
 import android.content.Context
 import android.util.Log
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.Exclude
 import com.google.firebase.firestore.ListenerRegistration
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONObject
@@ -25,6 +26,7 @@ object RoomLock {
         val expiresAt: Long = 0L,
         val releasedAt: Long = 0L
     ) {
+        @Exclude
         fun isValid(): Boolean = System.currentTimeMillis() < expiresAt
     }
 

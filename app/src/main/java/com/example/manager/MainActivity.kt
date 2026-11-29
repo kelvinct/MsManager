@@ -14,9 +14,14 @@ import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,6 +34,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -80,7 +87,6 @@ class MainActivity : ComponentActivity() {
 
     var cloudState by mutableStateOf<Map<String, AccountModel>>(emptyMap())
     var allDeviceSelections by mutableStateOf<List<DeviceSelection>>(emptyList())
-    // ★ 每個帳號獨立鎖
     var currentLocks by mutableStateOf<Map<String, RoomLock.LockInfo>>(emptyMap())
 
     lateinit var myDeviceId: String
@@ -100,7 +106,7 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putString("DEVICE_NAME", it).apply()
         }
 
-        // ★ 立即載入本地鎖快取（開 App 唔會空等）
+        // 載入本地鎖快取
         currentLocks = RoomLock.loadLocalCache(this)
 
         auth = FirebaseAuth.getInstance()
@@ -140,34 +146,76 @@ class MainActivity : ComponentActivity() {
     private fun intToBytes(value: Int): ByteArray = byteArrayOf((value shr 24).toByte(), (value shr 16).toByte(), (value shr 8).toByte(), value.toByte())
     private fun bytesToInt(b: ByteArray): Int = if (b.size < 4) 0 else (b[0].toInt() shl 24) or ((b[1].toInt() and 0xff) shl 16) or ((b[2].toInt() and 0xff) shl 8) or (b[3].toInt() and 0xff)
 
-    // ==================== 本地備份與恢復 ====================
-
+    // 20261130: 新增/更新備份（使用公共目錄中轉、不強制關閉遊戲、加上進度與完成提示）
     fun saveMergedAccount(name: String?, existingFullName: String?, isTW: Boolean, onComplete: (Boolean) -> Unit) {
-        if (isProcessing) return
+        // if (isProcessing) return
+        if (isProcessing) { Toast.makeText(this, "正在处理，请勿重复点击", Toast.LENGTH_SHORT).show(); return } // 20261130
         isProcessing = true
 
+        val isUpdate = existingFullName != null // 20261130
         val srcDir = Constant.getSourcePath(isTW)
         val root = Constant.getBackupPath(isTW)
         val pkg = if (isTW) "jp.co.mixi.monsterstrikeTW" else "jp.co.mixi.monsterstrike"
         val model = if (existingFullName != null) AccountModel.fromFullName(existingFullName)
         else AccountModel().apply { setName(name ?: "New"); setCreateDate(System.currentTimeMillis()) }
         val targetFile = File(root, model.toFullName())
-        val cache10 = File(cacheDir, "c10_${System.currentTimeMillis()}")
-        val cache13 = File(cacheDir, "c13_${System.currentTimeMillis()}")
+
+        // val cache10 = File(cacheDir, "c10_${System.currentTimeMillis()}")
+        // val cache13 = File(cacheDir, "c13_${System.currentTimeMillis()}")
+        // 20261130: 改用公共目錄作為中轉站，避免三星 Knox SELinux 攔截跨目錄讀寫
+        val tempDir = File("/sdcard/Download/ms_temp").apply { mkdirs() }
+        val cache10 = File(tempDir, "c10_${System.currentTimeMillis()}")
+        val cache13 = File(tempDir, "c13_${System.currentTimeMillis()}")
 
         lifecycleScope.launch(Dispatchers.IO) {
             var success = false
             val logMsg = StringBuilder()
             try {
+                // 20261130: 顯示頂部更新/新增進度橫幅
+                withContext(Dispatchers.Main) {
+                    transferProgress = if (isUpdate) "正在更新存檔: ${model.getName()} ..." else "正在新增備份: ${model.getName()} ..."
+                }
+
                 File(root).mkdirs()
-                val cmd = "cp $srcDir/${Constant.DATA10} ${cache10.absolutePath}\n" +
-                        "cp $srcDir/${Constant.DATA13} ${cache13.absolutePath}\n" +
-                        "chmod 666 ${cache10.absolutePath} ${cache13.absolutePath}\n" +
-                        "am force-stop $pkg"
+
+                // val has13 = if (cache13.exists()) "cp \"$srcDir/${Constant.DATA13}\" \"${cache13.absolutePath}\"" else "true"
+                // val cmd = "am force-stop $pkg ; sleep 1.5 ; " +
+                //         "if [ -f \"$srcDir/${Constant.DATA10}\" ]; then cp \"$srcDir/${Constant.DATA10}\" \"${cache10.absolutePath}\" ; else exit 2 ; fi ; " +
+                //         "if [ -f \"$srcDir/${Constant.DATA13}\" ]; then cp \"$srcDir/${Constant.DATA13}\" \"${cache13.absolutePath}\" ; fi ; " +
+                //         "echo \"BACKUP_DONE\""
+
+                // 20261130: 移除 am force-stop，更新與備份時不關閉正在運行的遊戲，並注入 SELinux 放行策略
+                val path10 = cache10.absolutePath
+                val path13 = cache13.absolutePath
+                val dst10 = "$srcDir/${Constant.DATA10}"
+                val dst13 = "$srcDir/${Constant.DATA13}"
+
+                val cmd = """
+                    CUR_CTX=`id -Z`
+                    DOMAIN=`echo "${'$'}CUR_CTX" | cut -d: -f3`
+                    if [ -x "/data/adb/ksud" ]; then
+                        /data/adb/ksud sepolicy patch "permissive ${'$'}DOMAIN" >/dev/null 2>&1
+                        /data/adb/ksud sepolicy patch "allow ${'$'}DOMAIN app_data_file dir *" >/dev/null 2>&1
+                        /data/adb/ksud sepolicy patch "allow ${'$'}DOMAIN app_data_file file *" >/dev/null 2>&1
+                    fi
+                    if [ -f "$dst10" ]; then
+                        cp -f "$dst10" "$path10" || exit 2
+                        chmod 666 "$path10"
+                    else
+                        echo "ERROR: 找不到 ${Constant.DATA10}"
+                        exit 3
+                    fi
+                    if [ -f "$dst13" ]; then
+                        cp -f "$dst13" "$path13" || exit 4
+                        chmod 666 "$path13"
+                    fi
+                    echo "BACKUP_DONE"
+                """.trimIndent()
 
                 val (cmdSuccess, cmdLog) = LinuxCommander.executeWithResult(cmd)
                 logMsg.append("执行命令:\n$cmd\n\n日志:\n$cmdLog")
-                if (!cmdSuccess) return@launch
+                // if (!cmdSuccess) return@launch
+                if (!cmdSuccess || !cmdLog.contains("BACKUP_DONE")) return@launch // 20261130
 
                 if (cache10.exists()) {
                     FileOutputStream(targetFile).use { out ->
@@ -178,8 +226,16 @@ class MainActivity : ComponentActivity() {
                     }
                     success = true
 
+                    // 20261130: 記錄為當前活躍帳號
+                    getSharedPreferences("MS_PREFS", MODE_PRIVATE).edit()
+                        .putString("LAST_${if (isTW) "TW" else "JP"}", model.getName()).apply()
+
                     val roomCode = getSharedPreferences("MS_PREFS", MODE_PRIVATE).getString("ROOM_CODE", "") ?: ""
                     if (roomCode.isNotEmpty()) {
+                        // 20261130: 顯示雲端同步提示
+                        withContext(Dispatchers.Main) {
+                            transferProgress = "本地已保存，正在同步至雲端: ${model.getName()} ..."
+                        }
                         val gameId = if (isTW) "monst_tw" else "monst_jp"
                         uploadFullAccountToCloud(roomCode, model, gameId, targetFile) { }
                     }
@@ -190,14 +246,23 @@ class MainActivity : ComponentActivity() {
                 if (cache13.exists()) cache13.delete()
                 isProcessing = false
                 withContext(Dispatchers.Main) {
+                    transferProgress = "" // 20261130
                     lastOperationLog = logMsg.toString()
-                    if (!success) AlertDialog.Builder(this@MainActivity).setTitle("备份失败").setMessage(logMsg.toString()).setPositiveButton("确定", null).show()
+                    // if (!success) AlertDialog.Builder(this@MainActivity).setTitle("备份失败").setMessage(logMsg.toString()).setPositiveButton("确定", null).show()
+                    // 20261130: 更新/新增完成時彈出明確結果提示
+                    if (success) {
+                        val actionText = if (isUpdate) "更新" else "新增"
+                        Toast.makeText(this@MainActivity, "✅ 帳號「${model.getName()}」${actionText}完成！", Toast.LENGTH_LONG).show()
+                    } else {
+                        AlertDialog.Builder(this@MainActivity).setTitle("备份失败").setMessage(logMsg.toString()).setPositiveButton("确定", null).show()
+                    }
                     onComplete(success)
                 }
             }
         }
     }
 
+    // 20261130: 切換/恢復帳號（公共目錄中轉、SELinux 放行、修復權限、加上進度與完成提示）
     fun switchMergedAccount(fullName: String, isTW: Boolean, onComplete: (Boolean) -> Unit) {
         if (isProcessing) { Toast.makeText(this, "正在处理，请勿重复点击", Toast.LENGTH_SHORT).show(); return }
         isProcessing = true
@@ -206,13 +271,24 @@ class MainActivity : ComponentActivity() {
         val srcDir = Constant.getSourcePath(isTW)
         val pkg = if (isTW) "jp.co.mixi.monsterstrikeTW" else "jp.co.mixi.monsterstrike"
         val backupFile = File(root, fullName)
-        val cache10 = File(cacheDir, "r10_${System.currentTimeMillis()}")
-        val cache13 = File(cacheDir, "r13_${System.currentTimeMillis()}")
+        // val cache10 = File(cacheDir, "r10_${System.currentTimeMillis()}")
+        // val cache13 = File(cacheDir, "r13_${System.currentTimeMillis()}")
+
+        // 20261130: 改用公共目錄作為中轉站，避免 Root 跨 App 讀取本程式私有 cacheDir 被三星 SELinux 攔截
+        val tempDir = File("/sdcard/Download/ms_temp").apply { mkdirs() }
+        val cache10 = File(tempDir, "r10_${System.currentTimeMillis()}")
+        val cache13 = File(tempDir, "r13_${System.currentTimeMillis()}")
 
         lifecycleScope.launch(Dispatchers.IO) {
             var success = false
             val logMsg = StringBuilder()
+            val targetAccName = AccountModel.fromFullName(fullName).getName() // 20261130
             try {
+                // 20261130: 顯示頂部切換進度橫幅
+                withContext(Dispatchers.Main) {
+                    transferProgress = "正在切換至帳號: $targetAccName ..."
+                }
+
                 if (!backupFile.exists()) {
                     val roomCode = getSharedPreferences("MS_PREFS", MODE_PRIVATE).getString("ROOM_CODE", "") ?: ""
                     if (roomCode.isEmpty()) {
@@ -229,6 +305,7 @@ class MainActivity : ComponentActivity() {
                         return@launch
                     }
                     logMsg.append("已从云端下载成功\n")
+                    withContext(Dispatchers.Main) { transferProgress = "正在寫入存檔: $targetAccName ..." } // 20261130
                 }
 
                 FileInputStream(backupFile).use { inp ->
@@ -250,20 +327,68 @@ class MainActivity : ComponentActivity() {
                     } else { cache10.writeBytes(backupFile.readBytes()) }
                 }
 
-                val has13 = if (cache13.exists()) "cp ${cache13.absolutePath} $srcDir/${Constant.DATA13}" else "true"
-                val cmd = "am force-stop $pkg\n" +
-                        "sleep 1.5\n" +
-                        "cp ${cache10.absolutePath} $srcDir/${Constant.DATA10}\n" +
-                        "$has13\n" +
-                        "APP_UID=\$(stat -c %u /data/data/$pkg)\n" +
-                        "APP_GID=\$(stat -c %g /data/data/$pkg)\n" +
-                        "chown \$APP_UID:\$APP_GID $srcDir/${Constant.DATA10}\n" +
-                        "chmod 600 $srcDir/${Constant.DATA10}\n" +
-                        "restorecon $srcDir/${Constant.DATA10}\n" +
-                        "chown \$APP_UID:\$APP_GID $srcDir/${Constant.DATA13}\n" +
-                        "chmod 600 $srcDir/${Constant.DATA13}\n" +
-                        "restorecon $srcDir/${Constant.DATA13}\n" +
-                        "echo \"RESTORE_DONE\""
+                // val has13 = if (cache13.exists()) "cp ${cache13.absolutePath} $srcDir/${Constant.DATA13}" else "true"
+                // val cmd = "am force-stop $pkg\n" +
+                //         "sleep 1.5\n" +
+                //         "cp ${cache10.absolutePath} $srcDir/${Constant.DATA10}\n" +
+                //         "$has13\n" +
+                //         "APP_UID=\$(stat -c %u /data/data/$pkg)\n" +
+                //         "APP_GID=\$(stat -c %g /data/data/$pkg)\n" +
+                //         "chown \$APP_UID:\$APP_GID $srcDir/${Constant.DATA10}\n" +
+                //         "chmod 600 $srcDir/${Constant.DATA10}\n" +
+                //         "restorecon $srcDir/${Constant.DATA10}\n" +
+                //         "chown \$APP_UID:\$APP_GID $srcDir/${Constant.DATA13}\n" +
+                //         "chmod 600 $srcDir/${Constant.DATA13}\n" +
+                //         "restorecon $srcDir/${Constant.DATA13}\n" +
+                //         "echo \"RESTORE_DONE\""
+
+                // 20261130: 使用 ksud 放行 SELinux 策略，相容三星臨時 Root 與 Magisk，並完整修復目錄與檔案權限
+                val path10 = cache10.absolutePath
+                val path13 = cache13.absolutePath
+                val dst10 = "$srcDir/${Constant.DATA10}"
+                val dst13 = "$srcDir/${Constant.DATA13}"
+
+                val cmd = """
+                    CUR_CTX=`id -Z`
+                    DOMAIN=`echo "${'$'}CUR_CTX" | cut -d: -f3`
+                    if [ -x "/data/adb/ksud" ]; then
+                        /data/adb/ksud sepolicy patch "permissive ${'$'}DOMAIN" >/dev/null 2>&1
+                        /data/adb/ksud sepolicy patch "allow ${'$'}DOMAIN app_data_file dir *" >/dev/null 2>&1
+                        /data/adb/ksud sepolicy patch "allow ${'$'}DOMAIN app_data_file file *" >/dev/null 2>&1
+                    fi
+                    am force-stop "$pkg"
+                    sleep 1
+                    if [ ! -d "$srcDir" ]; then
+                        mkdir -p "$srcDir"
+                    fi
+                    APP_UID=`stat -c %u "/data/data/$pkg" 2>/dev/null`
+                    APP_GID=`stat -c %g "/data/data/$pkg" 2>/dev/null`
+                    if [ -z "${'$'}APP_UID" ] || [ "${'$'}APP_UID" = "0" ]; then
+                        APP_UID=`dumpsys package "$pkg" | grep -m 1 "userId=" | sed 's/.*userId=\([0-9]*\).*/\1/'`
+                        APP_GID="${'$'}APP_UID"
+                    fi
+                    if [ -z "${'$'}APP_UID" ] || [ "${'$'}APP_UID" = "0" ]; then
+                        echo "ERROR: 无法获取UID"
+                        exit 2
+                    fi
+                    rm -f "$dst10"
+                    cp -f "$path10" "$dst10" || exit 3
+                    if [ -f "$path13" ]; then
+                        rm -f "$dst13"
+                        cp -f "$path13" "$dst13" || exit 4
+                    fi
+                    chown "${'$'}APP_UID:${'$'}APP_GID" "$srcDir"
+                    chmod 771 "$srcDir"
+                    chown "${'$'}APP_UID:${'$'}APP_GID" "$dst10" || exit 5
+                    chmod 600 "$dst10" || exit 6
+                    restorecon "$dst10"
+                    if [ -f "$dst13" ]; then
+                        chown "${'$'}APP_UID:${'$'}APP_GID" "$dst13" || exit 7
+                        chmod 600 "$dst13" || exit 8
+                        restorecon "$dst13"
+                    fi
+                    echo "RESTORE_DONE"
+                """.trimIndent()
 
                 logMsg.append("执行命令:\n$cmd\n\n日志:\n")
                 val (cmdSuccess, cmdLog) = LinuxCommander.executeWithResult(cmd)
@@ -275,35 +400,28 @@ class MainActivity : ComponentActivity() {
                         setLastUsedTime(System.currentTimeMillis())
                     }
                     val newFile = File(root, m.toFullName())
-// ★ 如果係同一個檔案名，唔需要重命名
+
+                    // ★ 安全重命名：先刪目標，失敗時用 copy+delete
                     if (backupFile.absolutePath != newFile.absolutePath) {
-                        // ★ 先檢查目標檔案，如果已存在就刪除（避免 rename 失敗）
                         if (newFile.exists()) {
                             Log.w("MS_SWITCH", "目標檔案已存在，先刪除: ${newFile.name}")
                             newFile.delete()
                         }
-
-                        // ★ 嘗試 rename
                         val renamed = backupFile.renameTo(newFile)
                         if (!renamed) {
-                            // ★ Rename 失敗 → 用 copy + delete 代替
                             Log.w("MS_SWITCH", "renameTo 失敗，改用 copy+delete")
                             try {
                                 backupFile.copyTo(newFile, overwrite = true)
                                 backupFile.delete()
-                                Log.d("MS_SWITCH", "copy+delete 成功: ${newFile.name}")
                             } catch (e: Exception) {
                                 Log.e("MS_SWITCH", "copy+delete 失敗", e)
                             }
                         }
-
-                        // ★ 更新 SharedPreferences
                         getSharedPreferences("MS_PREFS", MODE_PRIVATE).edit()
                             .putString("LAST_${if (isTW) "TW" else "JP"}", m.getName()).apply()
                     }
-
-// ★ 無論 rename 成功與否，都應該 success = true（因為切換本身成功）
                     success = true
+
                     val roomCode = getSharedPreferences("MS_PREFS", MODE_PRIVATE).getString("ROOM_CODE", "") ?: ""
                     val gameId = if (isTW) "monst_tw" else "monst_jp"
                     if (roomCode.isNotEmpty()) {
@@ -317,15 +435,29 @@ class MainActivity : ComponentActivity() {
                 if (cache13.exists()) cache13.delete()
                 isProcessing = false
                 withContext(Dispatchers.Main) {
+                    transferProgress = "" // 20261130
                     lastOperationLog = logMsg.toString()
-                    if (!success) AlertDialog.Builder(this@MainActivity).setTitle("恢复失败").setMessage(logMsg.toString()).setPositiveButton("确定", null).show()
+                    // if (!success) AlertDialog.Builder(this@MainActivity).setTitle("恢复失败").setMessage(logMsg.toString()).setPositiveButton("确定", null).show()
+                    // 20261130: 切換完成時彈出明確提示
+                    if (success) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "✅ 已切換至帳號「$targetAccName」",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        AlertDialog.Builder(this@MainActivity).setTitle("恢复失败")
+                            .setMessage(logMsg.toString()).setPositiveButton("确定", null).show()
+                    }
+
                     onComplete(success)
                 }
             }
         }
     }
 
-    // ★★★ 嘗試上鎖後切換（每帳號獨立鎖 + 異步 unlock）★★★
+
+                    // ★★★ 嘗試上鎖後切換（每帳號獨立鎖 + 異步 unlock）★★★
     fun tryLockAndSwitch(fullName: String, isTW: Boolean, onResult: (Boolean, String) -> Unit) {
         val roomCode = getSharedPreferences("MS_PREFS", MODE_PRIVATE).getString("ROOM_CODE", "") ?: ""
         if (roomCode.isEmpty()) {
@@ -341,9 +473,7 @@ class MainActivity : ComponentActivity() {
 
             withContext(Dispatchers.Main) {
                 if (errorMsg == null) {
-                    // ★ 上鎖成功 → 切換
                     switchMergedAccount(fullName, isTW) { success ->
-                        // ★ unlock 完全異步，唔阻塞回調
                         lifecycleScope.launch(Dispatchers.IO) {
                             RoomLock.unlock(db, roomCode, myDeviceId, model.getName(), gameId)
                         }
@@ -677,13 +807,11 @@ class MainActivity : ComponentActivity() {
             }
     }
 
-    // ★ 監聽整個 locks 集合（含本地快取同步）
     fun listenToLocks(roomCode: String, gameId: String) {
         if (roomCode.isEmpty()) return
         lockListener?.remove()
         lockListener = RoomLock.listenLocks(db, roomCode, gameId) { locks ->
             currentLocks = locks
-            // ★ 同步到本地快取
             RoomLock.saveLocalCache(this, locks)
         }
     }
@@ -721,6 +849,7 @@ fun FileManagerScreen() {
     val prefs = context.getSharedPreferences("MS_PREFS", Context.MODE_PRIVATE)
     var isTW by remember { mutableStateOf(prefs.getBoolean("SAVED_IS_TW", true)) }
     var isDeleteLocked by remember { mutableStateOf(true) }
+    // ★ 防並發刷新
     var isRefreshing by remember { mutableStateOf(false) }
 
     var showAddDialog by remember { mutableStateOf(false) }
@@ -747,6 +876,7 @@ fun FileManagerScreen() {
     val sdf = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
     var lastActiveName by remember(isTW) { mutableStateOf(prefs.getString("LAST_${if(isTW) "TW" else "JP"}", "") ?: "") }
 
+    // ★★★ 去重版 refreshList ★★★
     fun refreshList() {
         if (isRefreshing) {
             Log.d("MS_REFRESH", "跳過並發刷新")
@@ -792,6 +922,7 @@ fun FileManagerScreen() {
             isRefreshing = false
         }
     }
+
     LaunchedEffect(isTW, currentRoomCode) {
         prefs.edit().putBoolean("SAVED_IS_TW", isTW).apply()
         refreshList()
@@ -816,12 +947,62 @@ fun FileManagerScreen() {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(if (isTW) "MS管理 (台)" else "MS管理 (日)") },
-                actions = {
-                    IconButton(onClick = { showR2LogDialog = true }) {
-                        Icon(Icons.Default.Cloud, "R2日志",
-                            tint = if (R2Logger.logs.isNotEmpty()) Color(0xFF2196F3) else Color.Unspecified)
+                title = {
+                    // ★ 帶動畫效果嘅版本切換按鈕
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val isPressed by interactionSource.collectIsPressedAsState()
+
+                    val scale by animateFloatAsState(
+                        targetValue = if (isPressed) 0.92f else 1f,
+                        animationSpec = tween(durationMillis = 100),
+                        label = "scale"
+                    )
+
+                    val targetColor = if (isTW) Color(0xFF1976D2) else Color(0xFFD32F2F)
+                    val animatedColor by animateColorAsState(
+                        targetValue = targetColor,
+                        animationSpec = tween(durationMillis = 300),
+                        label = "color"
+                    )
+
+                    val rotation by animateFloatAsState(
+                        targetValue = if (isTW) 0f else 180f,
+                        animationSpec = tween(durationMillis = 400),
+                        label = "rotation"
+                    )
+
+                    Button(
+                        onClick = { isTW = !isTW },
+                        interactionSource = interactionSource,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = animatedColor,
+                            contentColor = Color.White
+                        ),
+                        shape = MaterialTheme.shapes.medium,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .scale(scale)
+                            .padding(4.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = "⇄",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .rotate(rotation)
+                                    .padding(end = 4.dp)
+                            )
+                            Text(
+                                text = if (isTW) "台版" else "日版",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
                     }
+                },
+                actions = {
+                    // 📱 設備監控
                     IconButton(onClick = { showDevicesDialog = true }) {
                         BadgedBox(badge = {
                             if (context.allDeviceSelections.size > 1) {
@@ -829,15 +1010,40 @@ fun FileManagerScreen() {
                             }
                         }) { Icon(Icons.Default.Devices, "设备监控") }
                     }
+                    // 🚪 房間號
                     IconButton(onClick = { roomInput = currentRoomCode; showRoomDialog = true }) {
                         Icon(Icons.Default.MeetingRoom, "房间号",
                             tint = if (currentRoomCode.isEmpty()) Color.Red else Color.Unspecified)
                     }
-                    IconButton(onClick = { showLogDialog = true }) { Icon(Icons.Default.BugReport, null) }
-                    IconButton(onClick = { isTW = !isTW }) { Icon(Icons.Default.SyncAlt, null) }
-                    IconButton(onClick = { isDeleteLocked = !isDeleteLocked }) { Icon(if (isDeleteLocked) Icons.Default.Lock else Icons.Default.LockOpen, null) }
+                    // 🔒 鎖定
+                    IconButton(onClick = { isDeleteLocked = !isDeleteLocked }) {
+                        Icon(if (isDeleteLocked) Icons.Default.Lock else Icons.Default.LockOpen, null)
+                    }
+                    // ⋮ 選單
                     IconButton(onClick = { showMenu = true }) { Icon(Icons.Default.MoreVert, null) }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        // ☁️ R2 日誌
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (R2Logger.logs.isNotEmpty()) "☁️ R2 日誌 (${R2Logger.logs.size})"
+                                    else "☁️ R2 日誌"
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Default.Cloud, null,
+                                    tint = if (R2Logger.logs.isNotEmpty()) Color(0xFF2196F3) else Color.Unspecified)
+                            },
+                            onClick = { showR2LogDialog = true; showMenu = false }
+                        )
+                        // 🐞 操作日誌
+                        DropdownMenuItem(
+                            text = { Text("🐞 操作日誌") },
+                            leadingIcon = { Icon(Icons.Default.BugReport, null) },
+                            onClick = { showLogDialog = true; showMenu = false }
+                        )
+                        Divider()
+                        // 批量上傳
                         DropdownMenuItem(
                             text = { Text("全部上传到云端（含文件）") },
                             leadingIcon = { Icon(Icons.Default.CloudUpload, null) },
@@ -859,6 +1065,7 @@ fun FileManagerScreen() {
                                     .show()
                             }
                         )
+                        // 從雲端恢復
                         DropdownMenuItem(
                             text = { Text("从云端恢复所有（新设备）") },
                             leadingIcon = { Icon(Icons.Default.CloudDownload, null) },
@@ -886,16 +1093,19 @@ fun FileManagerScreen() {
                             }
                         )
                         Divider()
+                        // 清理本機記錄
                         DropdownMenuItem(
                             text = { Text("清理本機記錄") },
                             leadingIcon = { Icon(Icons.Default.DeleteSweep, null) },
                             onClick = { showCleanOwnDialog = true; showMenu = false }
                         )
+                        // 重置顏色
                         DropdownMenuItem(
                             text = { Text("重置所有顏色") },
                             leadingIcon = { Icon(Icons.Default.Refresh, null) },
                             onClick = { showResetConfirm = true; showMenu = false }
                         )
+                        // 關於
                         DropdownMenuItem(
                             text = { Text("關於本程式") },
                             leadingIcon = { Icon(Icons.Default.Info, null) },
@@ -938,15 +1148,22 @@ fun FileManagerScreen() {
                     val cloudModel = context.cloudState[localModel.getName()]
                     val model = if (cloudModel != null && cloudModel.getLastUsedTime() > localModel.getLastUsedTime()) cloudModel else localModel
 
-                    // ★ 每個帳號獨立鎖
                     val lock = context.currentLocks[model.getName()]
-                    val isLockedByOther = lock != null
-                            && lock.holderDeviceId != context.myDeviceId
+                    val isLockedByOther = lock != null && lock.holderDeviceId != context.myDeviceId
 
                     val isLast = model.getName() == lastActiveName
-                    val otherDevicesUsingThis = context.allDeviceSelections.filter {
-                        it.deviceId != context.myDeviceId && it.selectedAccount == model.getName()
+
+                    // ★ 所有設備（包括自己）
+                    val allDevicesUsingThis = context.allDeviceSelections.filter {
+                        it.selectedAccount == model.getName()
                     }
+                    val myDeviceSelection = allDevicesUsingThis.firstOrNull {
+                        it.deviceId == context.myDeviceId
+                    }
+                    val otherDevicesUsingThis = allDevicesUsingThis.filter {
+                        it.deviceId != context.myDeviceId
+                    }
+
                     val existsInCloud = cloudModel != null
                     val isUsed = model.isUsedToday()
 
@@ -983,7 +1200,6 @@ fun FileManagerScreen() {
                                         Toast.makeText(context, "🔒 ${lock!!.holderDeviceName} 正在使用此帳號", Toast.LENGTH_SHORT).show()
                                         return@combinedClickable
                                     }
-                                    // ★ 樂觀更新：立即變藍，Firestore 背景跑
                                     doSwitch(context, model, fullName, isTW, prefs, ::refreshList)
                                 },
                                 onLongClick = {
@@ -997,38 +1213,72 @@ fun FileManagerScreen() {
                                 if (isLast) Icon(Icons.AutoMirrored.Filled.ArrowForward, null, tint = Color.White, modifier = Modifier.padding(end = 8.dp))
 
                                 Column(modifier = Modifier.weight(1f)) {
+                                    // 帳號名
                                     Text(model.getName(), fontSize = 20.sp, fontWeight = FontWeight.Bold,
                                         color = if (isLast) Color.White else Color.Black)
+                                    // 次數 | 時間
                                     Text("次數: ${model.getFrequency()} | ${sdf.format(Date(model.getLastUsedTime()))}",
                                         fontSize = 12.sp, color = if (isLast) Color.LightGray else Color.DarkGray)
 
+                                    // 鎖定提示
                                     if (isLockedByOther) {
                                         Text("🔒 ${lock!!.holderDeviceName} 使用中",
                                             fontSize = 11.sp, color = Color(0xFFD32F2F), fontWeight = FontWeight.Bold)
                                     }
 
-                                    if (otherDevicesUsingThis.isNotEmpty()) {
-                                        val names = otherDevicesUsingThis.joinToString(", ") { it.deviceName }
-                                        Text("📱 $names", fontSize = 11.sp,
-                                            color = if (isLast) Color.White else Color(0xFFE65100),
-                                            fontWeight = FontWeight.Bold)
+                                    // ★★★ 設備名稱列表 ★★★
+                                    if (allDevicesUsingThis.isNotEmpty()) {
+                                        Spacer(Modifier.height(4.dp))
+                                        // 自己
+                                        if (myDeviceSelection != null) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Box(modifier = Modifier
+                                                    .size(6.dp)
+                                                    .background(
+                                                        if (isLast) Color.White else Color(0xFF1976D2),
+                                                        shape = MaterialTheme.shapes.small
+                                                    ))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("📱 ${myDeviceSelection.deviceName} (你)",
+                                                    fontSize = 11.sp,
+                                                    color = if (isLast) Color.White else Color(0xFF1976D2),
+                                                    fontWeight = FontWeight.Bold)
+                                            }
+                                        }
+                                        // 其他設備
+                                        otherDevicesUsingThis.forEach { device ->
+                                            Spacer(Modifier.height(2.dp))
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Box(modifier = Modifier
+                                                    .size(6.dp)
+                                                    .background(
+                                                        if (isLast) Color.White else Color(0xFF4CAF50),
+                                                        shape = MaterialTheme.shapes.small
+                                                    ))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text("📱 ${device.deviceName}",
+                                                    fontSize = 11.sp,
+                                                    color = if (isLast) Color.White else Color(0xFFE65100),
+                                                    fontWeight = FontWeight.Bold)
+                                            }
+                                        }
                                     }
+
+                                    // ☁️ 雲端已有
                                     if (existsInCloud) {
-                                        Text("☁️ 云端已有", fontSize = 10.sp,
+                                        Spacer(Modifier.height(2.dp))
+                                        Text("☁️ 雲端已有", fontSize = 10.sp,
                                             color = if (isLast) Color.White else Color(0xFF1976D2))
                                     }
                                 }
 
-                                if (isLockedByOther) {
-                                    Icon(Icons.Default.Lock, "被鎖", tint = Color(0xFF616161))
-                                    Spacer(Modifier.width(8.dp))
-                                }
-
+                                // 橙色點（有其他設備）
                                 if (otherDevicesUsingThis.isNotEmpty()) {
                                     Box(modifier = Modifier.size(10.dp).background(Color(0xFFFF9800), shape = MaterialTheme.shapes.small))
                                     Spacer(Modifier.width(8.dp))
                                 }
 
+                                // ☁️ 雲端上傳按鈕
                                 IconButton(onClick = {
                                     if (isLockedByOther) {
                                         Toast.makeText(context, "🔒 被鎖定中", Toast.LENGTH_SHORT).show()
@@ -1046,7 +1296,7 @@ fun FileManagerScreen() {
                                         context.transferProgress = "正在上传 ${model.getName()}..."
                                         context.uploadFullAccountToCloud(currentRoomCode, model, if (isTW) "monst_tw" else "monst_jp", localFile) { success ->
                                             context.transferProgress = ""
-                                            Toast.makeText(context, if (success) "已上传到云端" else "上传失败，查看☁️日志", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(context, if (success) "已上传到云端" else "上传失败", Toast.LENGTH_SHORT).show()
                                         }
                                     }
                                 }) {
@@ -1057,8 +1307,8 @@ fun FileManagerScreen() {
                                     )
                                 }
 
+                                // 本機選中三角
                                 if (isLast) Icon(Icons.Default.PlayArrow, null, tint = Color.White)
-                                else if (isUsed) Icon(Icons.Default.Done, null, tint = Color(0xFFF57F17))
                             }
                         }
                     }
@@ -1283,17 +1533,15 @@ private fun doSwitch(
 ) {
     val localKey = "LAST_${if(isTW) "TW" else "JP"}"
 
-    // ★ 立即更新本地 UI（唔等 Firestore，卡片秒變藍）
+    // 樂觀更新：立即變藍
     prefs.edit()
         .putString(localKey, model.getName())
         .putLong("${localKey}_TIME", System.currentTimeMillis())
         .apply()
     refreshList()
 
-    // ★ 背景執行上鎖 + 切換
     context.tryLockAndSwitch(fullName, isTW) { success, errorMsg ->
         if (!success && errorMsg.isNotEmpty()) {
-            // 上鎖失敗 → 還原本地狀態
             prefs.edit().remove(localKey).apply()
             refreshList()
             android.app.AlertDialog.Builder(context)

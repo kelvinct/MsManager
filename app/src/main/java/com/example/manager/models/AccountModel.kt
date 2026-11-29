@@ -1,6 +1,7 @@
 package com.example.manager.models
 
 import com.example.manager.Constant
+import com.google.firebase.firestore.Exclude // 🔥 引入 Exclude 注解
 import java.io.File
 import java.util.Calendar
 
@@ -27,6 +28,7 @@ class AccountModel {
     // 顺序：name, frequency, createDate, lastUsedTime
     fun toFullName(): String = "$name${Constant.SEPARATOR}$frequency${Constant.SEPARATOR}$createDate${Constant.SEPARATOR}$lastUsedTime"
 
+    @Exclude // 这里直接写 @Exclude
     fun isUsedToday(): Boolean {
         if (lastUsedTime == 0L) return false
         val now = Calendar.getInstance()
