@@ -78,6 +78,7 @@ class MainActivity : ComponentActivity() {
     private var isProcessing = false
     var lastOperationLog by mutableStateOf("暂无日志")
     var transferProgress by mutableStateOf("")
+    var isKeepScreenOn by mutableStateOf(false) // 20261130: 全局螢幕常亮狀態
 
     private lateinit var auth: FirebaseAuth
     private lateinit var db: FirebaseFirestore
@@ -123,9 +124,51 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-
+        // 20261130: 啟動時讀取並恢復上次的螢幕常亮設定
+        isKeepScreenOn = prefs.getBoolean("KEEP_SCREEN_ON", false)
+        if (isKeepScreenOn) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
         setContent { MaterialTheme { FileManagerScreen() } }
     }
+    // 20261130: 一鍵切換全局系統常亮（純原生免 Root 實作，支援所有 Android 手機）
+    fun toggleGlobalKeepScreenOn() {
+        // 1. 檢查是否已獲得「修改系統設定 (WRITE_SETTINGS)」標準權限
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.System.canWrite(this)) {
+            Toast.makeText(this, "請先開啟「允許修改系統設定」權限", Toast.LENGTH_LONG).show()
+            val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
+                data = Uri.parse("package:$packageName")
+            }
+            startActivity(intent)
+            return
+        }
+
+        // 2. 已獲授權，直接透過 Android 原生 API 修改全局息屏時間（完全不需要 su / Root）
+        val targetState = !isKeepScreenOn
+        try {
+            val timeoutInt = if (targetState) 2147483647 else 120000
+            val ok = Settings.System.putInt(contentResolver, Settings.System.SCREEN_OFF_TIMEOUT, timeoutInt)
+
+            if (ok) {
+                isKeepScreenOn = targetState
+                getSharedPreferences("MS_PREFS", MODE_PRIVATE).edit()
+                    .putBoolean("KEEP_SCREEN_ON", targetState).apply()
+
+                if (targetState) {
+                    window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    Toast.makeText(this@MainActivity, "☀️ 已開啟全局螢幕常亮（遊戲掛機不熄屏）", Toast.LENGTH_SHORT).show()
+                } else {
+                    window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    Toast.makeText(this@MainActivity, "🌙 已關閉常亮（恢復 2 分鐘自動休眠）", Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                Toast.makeText(this@MainActivity, "❌ 系統拒絕修改息屏時間", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            Toast.makeText(this@MainActivity, "❌ 設定異常: ${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
 
     private fun checkStoragePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -1094,6 +1137,24 @@ fun FileManagerScreen() {
                         )
                         Divider()
                         // 清理本機記錄
+                        // 20261130: 全局螢幕常亮開關
+                        DropdownMenuItem(
+                            text = {
+                                Text(if (context.isKeepScreenOn) "☀️ 螢幕常亮：已開啟" else "🌙 螢幕常亮：已關閉")
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (context.isKeepScreenOn) Icons.Default.BrightnessHigh else Icons.Default.BrightnessLow,
+                                    contentDescription = null,
+                                    tint = if (context.isKeepScreenOn) Color(0xFFFF9800) else Color.Unspecified
+                                )
+                            },
+                            onClick = {
+                                context.toggleGlobalKeepScreenOn()
+                                showMenu = false
+                            }
+                        )
+
                         DropdownMenuItem(
                             text = { Text("清理本機記錄") },
                             leadingIcon = { Icon(Icons.Default.DeleteSweep, null) },
