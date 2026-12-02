@@ -25,6 +25,7 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState // 20261202
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -917,6 +918,8 @@ fun FileManagerScreen() {
 
     val backupList = remember { mutableStateListOf<String>() }
     val sdf = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    val listState = rememberLazyListState() // 20261202: 列表捲動狀態，用於一鍵定位最後使用帳號
+    val coroutineScope = rememberCoroutineScope() // 20261202: 協程作用域，用於執行平滑捲動動畫
     var lastActiveName by remember(isTW) { mutableStateOf(prefs.getString("LAST_${if(isTW) "TW" else "JP"}", "") ?: "") }
 
     // ★★★ 去重版 refreshList ★★★
@@ -1176,6 +1179,7 @@ fun FileManagerScreen() {
                 }
             )
         },
+        /*
         floatingActionButton = {
             Column(horizontalAlignment = Alignment.End) {
                 if (lastActiveName.isNotEmpty()) {
@@ -1190,7 +1194,51 @@ fun FileManagerScreen() {
                 Spacer(Modifier.height(8.dp))
                 FloatingActionButton(onClick = { accountNameInput = ""; showAddDialog = true }) { Icon(Icons.Default.Add, null) }
             }
+        }*/
+        floatingActionButton = {
+            Column(horizontalAlignment = Alignment.End) {
+                // 20261202: 一鍵定位按鈕永遠顯示（不受 lastActiveName 限制）
+                SmallFloatingActionButton(
+                    onClick = {
+                        if (lastActiveName.isEmpty()) {
+                            Toast.makeText(context, "尚未切換過任何帳號", Toast.LENGTH_SHORT).show()
+                            return@SmallFloatingActionButton
+                        }
+                        val targetIndex = backupList.indexOfFirst {
+                            AccountModel.fromFullName(it).getName() == lastActiveName
+                        }
+                        if (targetIndex >= 0) {
+                            coroutineScope.launch {
+                                listState.animateScrollToItem(targetIndex)
+                            }
+                        } else {
+                            Toast.makeText(context, "找不到上次使用的帳號", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    containerColor = Color(0xFF2196F3),
+                    contentColor = Color.White
+                ) {
+                    Icon(Icons.Default.MyLocation, contentDescription = "定位上次使用帳號")
+                }
+                Spacer(Modifier.height(8.dp))
+
+                // 原有的更新備份小按鈕（有選中帳號時顯示）
+                if (lastActiveName.isNotEmpty()) {
+                    SmallFloatingActionButton(
+                        onClick = { if (!isDeleteLocked) {
+                            val f = backupList.find { AccountModel.fromFullName(it).getName() == lastActiveName }
+                            f?.let { context.saveMergedAccount(null, it, isTW) { refreshList() } }
+                        } else { Toast.makeText(context, "請先解鎖", Toast.LENGTH_SHORT).show() } },
+                        containerColor = if (isDeleteLocked) Color.LightGray else MaterialTheme.colorScheme.secondaryContainer
+                    ) { Icon(Icons.Default.Refresh, null, tint = if(isDeleteLocked) Color.Gray else Color.Unspecified) }
+                    Spacer(Modifier.height(8.dp))
+                }
+
+                // 原有的新增備份主按鈕（永遠顯示）
+                FloatingActionButton(onClick = { accountNameInput = ""; showAddDialog = true }) { Icon(Icons.Default.Add, null) }
+            }
         }
+
     ) { padding ->
         Column(modifier = Modifier.padding(padding).fillMaxSize()) {
             if (context.transferProgress.isNotEmpty()) {
@@ -1203,7 +1251,9 @@ fun FileManagerScreen() {
                 }
             }
 
-            LazyColumn(modifier = Modifier.fillMaxSize()) {
+            // LazyColumn(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) { // 20261202: 綁定 listState 支援一鍵定位
+
                 items(backupList, key = { it }) { fullName ->
                     val localModel = AccountModel.fromFullName(fullName)
                     val cloudModel = context.cloudState[localModel.getName()]
